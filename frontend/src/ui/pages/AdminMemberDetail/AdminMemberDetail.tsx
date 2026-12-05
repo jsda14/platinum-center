@@ -106,6 +106,7 @@ export function AdminMemberDetail() {
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState<boolean>(false);
   const [daysUsedVal, setDaysUsedVal] = useState<number>(0);
   const [correctPlanValue, setCorrectPlanValue] = useState<string>('');
+  const [correctAmountValue, setCorrectAmountValue] = useState<number | null>(null);
   const [isSplitPayment, setIsSplitPayment] = useState(false);
 
   // Forms hooks
@@ -435,10 +436,16 @@ export function AdminMemberDetail() {
         <Popconfirm
           title="Corregir plan del pago"
           description={
-            <div style={{ marginTop: 8, width: 220 }}>
+            <div style={{ marginTop: 8, width: 240 }}>
               <Select
                 value={correctPlanValue}
-                onChange={setCorrectPlanValue}
+                onChange={(val) => {
+                  setCorrectPlanValue(val);
+                  // Autocompletar con el precio de lista del plan nuevo, pero
+                  // queda editable debajo por si hubo trueque/descuento real.
+                  const defaultPlan = activePlans.find(p => p.slug === val);
+                  if (defaultPlan) setCorrectAmountValue(defaultPlan.price);
+                }}
                 style={{ width: '100%' }}
                 placeholder="Plan correcto"
               >
@@ -448,8 +455,19 @@ export function AdminMemberDetail() {
                   </Select.Option>
                 ))}
               </Select>
+              <InputNumber
+                value={correctAmountValue}
+                onChange={(val) => setCorrectAmountValue(val)}
+                style={{ width: '100%', marginTop: 8 }}
+                min={0}
+                step={1000}
+                formatter={(val) => `$ ${val}`.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}
+                parser={(val) => Number((val || '').replace(/\$\s?|,/g, ''))}
+                placeholder="Monto real cobrado"
+              />
               <div style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-secondary)', marginTop: 6 }}>
                 Mantiene la misma fecha de inicio, solo cambia el plan y recalcula el vencimiento.
+                El monto se autocompleta con el precio de lista pero es editable (ej. trueque/descuento).
                 Solo funciona si este sigue siendo el plan vigente del miembro.
               </div>
             </div>
@@ -463,7 +481,11 @@ export function AdminMemberDetail() {
             }
             try {
               setIsSubmitting(true);
-              await adminRepository.correctPaymentPlan(record.id, correctPlanValue);
+              await adminRepository.correctPaymentPlan(
+                record.id,
+                correctPlanValue,
+                correctAmountValue !== null ? correctAmountValue : undefined
+              );
               message.success('Plan corregido');
               await loadDetail(false);
             } catch (err: unknown) {
@@ -478,7 +500,10 @@ export function AdminMemberDetail() {
             type="text"
             size="small"
             icon={<EditOutlined />}
-            onClick={() => setCorrectPlanValue(record.plan)}
+            onClick={() => {
+              setCorrectPlanValue(record.plan);
+              setCorrectAmountValue(record.amount ?? null);
+            }}
           >
             Corregir plan
           </Button>
