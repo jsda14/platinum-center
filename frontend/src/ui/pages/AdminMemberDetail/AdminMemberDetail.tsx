@@ -105,6 +105,7 @@ export function AdminMemberDetail() {
   const [isChipModalOpen, setIsChipModalOpen] = useState<boolean>(false);
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState<boolean>(false);
   const [daysUsedVal, setDaysUsedVal] = useState<number>(0);
+  const [correctPlanValue, setCorrectPlanValue] = useState<string>('');
   const [isSplitPayment, setIsSplitPayment] = useState(false);
 
   // Forms hooks
@@ -426,6 +427,63 @@ export function AdminMemberDetail() {
         }
         return <Tag color={color}>{label}</Tag>;
       }
+    },
+    {
+      title: 'Acciones',
+      key: 'actions',
+      render: (_: unknown, record: any) => (
+        <Popconfirm
+          title="Corregir plan del pago"
+          description={
+            <div style={{ marginTop: 8, width: 220 }}>
+              <Select
+                value={correctPlanValue}
+                onChange={setCorrectPlanValue}
+                style={{ width: '100%' }}
+                placeholder="Plan correcto"
+              >
+                {activePlans.map(plan => (
+                  <Select.Option key={plan.id} value={plan.slug}>
+                    {plan.name}
+                  </Select.Option>
+                ))}
+              </Select>
+              <div style={{ fontSize: 'var(--font-size-xs)', color: 'var(--color-text-secondary)', marginTop: 6 }}>
+                Mantiene la misma fecha de inicio, solo cambia el plan y recalcula el vencimiento.
+                Solo funciona si este sigue siendo el plan vigente del miembro.
+              </div>
+            </div>
+          }
+          okText="Corregir"
+          cancelText="Cancelar"
+          onConfirm={async () => {
+            if (!correctPlanValue || correctPlanValue === record.plan) {
+              message.error('Selecciona un plan distinto al que ya tiene');
+              return;
+            }
+            try {
+              setIsSubmitting(true);
+              await adminRepository.correctPaymentPlan(record.id, correctPlanValue);
+              message.success('Plan corregido');
+              await loadDetail(false);
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : 'Error al corregir el plan';
+              message.error(msg);
+            } finally {
+              setIsSubmitting(false);
+            }
+          }}
+        >
+          <Button
+            type="text"
+            size="small"
+            icon={<EditOutlined />}
+            onClick={() => setCorrectPlanValue(record.plan)}
+          >
+            Corregir plan
+          </Button>
+        </Popconfirm>
+      )
     }
   ];
 

@@ -727,5 +727,28 @@ export const adminRepository = {
       const errData = await response.json().catch(() => ({}));
       throw new Error(errData.detail || 'Error al actualizar días consumidos');
     }
+  },
+
+  async correctPaymentPlan(paymentId: string, plan: string, amount?: number): Promise<void> {
+    const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+    const { data: sessionData } = await supabase.auth.getSession();
+    const token = sessionData.session?.access_token;
+
+    const body: { plan: string; amount?: number } = { plan };
+    if (amount !== undefined) body.amount = amount;
+
+    const response = await fetch(`${apiUrl}/admin/payments/${paymentId}/correct-plan`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.detail || 'Error al corregir el plan del pago');
+    }
   }
 };

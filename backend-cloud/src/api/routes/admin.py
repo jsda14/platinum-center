@@ -1224,6 +1224,146 @@ async def update_scheduled_payment(
         "plan_end_date": new_end.isoformat()
     }).eq("id", payment_id).execute()
 
+
+class CorrectAppliedPaymentRequest(BaseModel):
+    plan: str                      # slug o id del plan correcto
+    amount: Optional[float] = None # si también se cobró mal, corrige el monto
+
+
+@router.put("/admin/payments/{payment_id}/correct-plan")
+async def correct_applied_payment_plan(
+    payment_id: str,
+    data: CorrectAppliedPaymentRequest,
+    authorization: Optional[str] = Header(None)
+):
+    """
+    Corrige el PLAN de un pago que ya se aplicó (ej. el admin seleccionó
+    "1_month" por error cuando el cliente pagó "15_days"). No existía
+    ninguna forma de arreglar esto -- /schedule explícitamente rechaza
+    pagos ya aplicados, y no hay otro endpoint que toque payments.plan.
+
+    Solo corrige el pago que es AHORITA el plan vigente del miembro (misma
+    plan_start_date que members.start_date) -- si ya hay un pago posterior
+    que lo reemplazó, se rechaza con un mensaje claro en vez de pisar un
+    estado que ya avanzó.
+
+    Mantiene la MISMA fecha de inicio (el día real que se registró el
+    pago) y recalcula el fin según la duración del plan correcto. Ajusta
+    member_day_passes: cierra el pase viejo si se sale de "15_days", crea
+    uno nuevo si se entra a "15_days".
+    """
+    role = get_current_user_role(authorization)
+    if role not in ["super_admin", "receptionist"]:
+        raise HTTPException(status_code=403, detail="Sin permisos")
+
+    payment_res = supabase_client.table("payments")\
+        .select("id, member_id, plan, amount, plan_start_date, plan_end_date, activation_applied")\
+        .eq("id", payment_id)\
+        .execute()
+
+    if not payment_res.data:
+        raise HTTPException(status_code=404, detail="Pago no encontrado")
+
+    payment = payment_res.data[0]
+
+    if payment.get("activation_applied") is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="Este pago todavía no se aplicó (sigue programado) -- usa PUT /admin/payments/{id}/schedule para corregirlo."
+        )
+
+    old_plan_slug = payment.get("plan")
+    member_id = payment["member_id"]
+
+    # Resolver el plan nuevo (slug o uuid, igual que en register_payment)
+    plan_res = supabase_client.table("plans")\
+        .select("duration_days, slug")\
+        .eq("slug", data.plan)\
+        .execute()
+    if not plan_res.data:
+        plan_res = supabase_client.table("plans")\
+            .select("duration_days, slug")\
+            .eq("id", data.plan)\
+            .execute()
+    if not plan_res.data:
+        raise HTTPException(status_code=404, detail=f"Plan '{data.plan}' no encontrado")
+
+    plan_info = plan_res.data[0]
+    new_duration_days = plan_info.get("duration_days") or 30
+    new_plan_slug = plan_info.get("slug") or data.plan
+
+    if new_plan_slug == old_plan_slug:
+        raise HTTPException(status_code=400, detail="El plan corregido es igual al que ya tiene -- no hay nada que cambiar")
+
+    # Guardia: este pago debe seguir siendo el plan VIGENTE del miembro.
+    # Si members.start_date ya no coincide con el de este pago, algo más
+    # reciente lo reemplazó -- no se debe pisar ese estado a ciegas.
+    member_res = supabase_client.table("members")\
+        .select("plan, status, start_date, end_date, card_no, zkteco_user_id, profile_id")\
+        .eq("id", member_id)\
+        .execute()
+    if not member_res.data:
+        raise HTTPException(status_code=404, detail="Miembro no encontrado")
+    member = member_res.data[0]
+
+    if member.get("plan") != old_plan_slug or member.get("start_date") != payment.get("plan_start_date"):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Este pago ya no refleja el plan vigente del miembro (algo más "
+                "reciente lo reemplazó desde entonces) -- corregirlo ahora pisaría "
+                "ese estado. Si de verdad hay que arreglarlo, hazlo manualmente en "
+                "la base de datos con cuidado, no con este endpoint."
+            )
+        )
+
+    # Recalcular fechas: MISMA fecha de inicio, nueva duración
+    new_start_date = payment["plan_start_date"]
+    new_end_date = (date.fromisoformat(new_start_date) + timedelta(days=new_duration_days)).isoformat()
+
+    bogota_tz = timezone(timedelta(hours=-5))
+    now = datetime.now(bogota_tz)
+
+    update_payment = {"plan": new_plan_slug, "plan_end_date": new_end_date}
+    if data.amount is not None:
+        update_payment["amount"] = data.amount
+    supabase_client.table("payments").update(update_payment).eq("id", payment_id).execute()
+
+    supabase_client.table("members").update({
+        "plan": new_plan_slug,
+        "end_date": new_end_date,
+        "updated_at": now.isoformat()
+    }).eq("id", member_id).execute()
+
+    if old_plan_slug == "15_days" and new_plan_slug != "15_days":
+        # Salió de 15_days: cerrar el day_pass que había quedado de este pago
+        supabase_client.table("member_day_passes")\
+            .update({"status": "exhausted"})\
+            .eq("member_id", member_id)\
+            .eq("payment_id", payment_id)\
+            .eq("status", "active")\
+            .execute()
+    elif old_plan_slug != "15_days" and new_plan_slug == "15_days":
+        # Entró a 15_days: crear el day_pass que debió crearse desde el inicio
+        supabase_client.table("member_day_passes").insert({
+            "member_id": member_id,
+            "payment_id": payment_id,
+            "days_total": 15,
+            "days_used": 0,
+            "valid_from": new_start_date,
+            "valid_until": new_end_date,
+            "status": "active"
+        }).execute()
+
+    return {
+        "status": "ok",
+        "payment_id": payment_id,
+        "old_plan": old_plan_slug,
+        "new_plan": new_plan_slug,
+        "plan_start_date": new_start_date,
+        "plan_end_date": new_end_date
+    }
+
     return {"status": "ok", "plan_start_date": new_start.isoformat(), "plan_end_date": new_end.isoformat()}
 
 
