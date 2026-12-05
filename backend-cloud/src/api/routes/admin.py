@@ -1224,6 +1224,8 @@ async def update_scheduled_payment(
         "plan_end_date": new_end.isoformat()
     }).eq("id", payment_id).execute()
 
+    return {"status": "ok", "plan_start_date": new_start.isoformat(), "plan_end_date": new_end.isoformat()}
+
 
 class CorrectAppliedPaymentRequest(BaseModel):
     plan: str                      # slug o id del plan correcto
@@ -1363,8 +1365,6 @@ async def correct_applied_payment_plan(
         "plan_start_date": new_start_date,
         "plan_end_date": new_end_date
     }
-
-    return {"status": "ok", "plan_start_date": new_start.isoformat(), "plan_end_date": new_end.isoformat()}
 
 
 @router.post("/admin/members/group-payment")
