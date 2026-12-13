@@ -4,7 +4,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 from fastapi import APIRouter, Header, HTTPException, status
 from src.infrastructure.supabase import supabase_client
-from src.infrastructure.zkteco.tunnel_client import activate_member
+from src.infrastructure.zkteco.tunnel_client import activate_member, deactivate_member
 
 logger = logging.getLogger(__name__)
 
@@ -36,32 +36,64 @@ async def expire_members(
     try:
         # 1. Buscar los que cumplen el criterio
         res = supabase_client.table("members")\
-            .select("id")\
+            .select("id, card_no, zkteco_user_id, profile_id")\
             .eq("status", "active")\
             .lt("end_date", today_str)\
             .execute()
-            
+
         members_to_expire = res.data or []
-        
+
         if not members_to_expire:
             logger.info("[EXPIRE_JOB] No hay membresías para expirar hoy.")
             return {"expired_count": 0, "member_ids": []}
-            
+
         member_ids = [m["id"] for m in members_to_expire]
         logger.info(f"[EXPIRE_JOB] Encontradas {len(member_ids)} membresías a expirar: {member_ids}")
-        
+
         # 2. Actualizar status a 'expired' de forma masiva
         update_res = supabase_client.table("members")\
             .update({"status": "expired"})\
             .in_("id", member_ids)\
             .execute()
-            
+
         expired_count = len(update_res.data) if update_res.data else 0
         logger.info(f"[EXPIRE_JOB] Éxito. {expired_count} membresías expiradas.")
-        
+
+        # 3. Desactivar el chip en ZKBioSecurity para cada uno. Este paso NO
+        # existía -- la expiración por fecha solo tocaba la base de datos,
+        # así que el chip se quedaba activo indefinidamente: el sistema
+        # mostraba "vencido" pero la puerta seguía abriendo con normalidad.
+        # (El único camino que sí desactivaba el chip era el de agotar días
+        # consumibles dentro de /access-event en zkteco.py -- este cron, que
+        # expira por FECHA, nunca pasaba por ahí.)
+        deactivation_errors = []
+        for m in members_to_expire:
+            if not m.get("card_no"):
+                continue
+            full_name = "Miembro"
+            profile_id = m.get("profile_id")
+            if profile_id:
+                profile_res = supabase_client.table("profiles")\
+                    .select("full_name")\
+                    .eq("id", profile_id)\
+                    .execute()
+                if profile_res.data:
+                    full_name = profile_res.data[0].get("full_name", "Miembro")
+            try:
+                await deactivate_member(
+                    member_id=m["id"],
+                    zkteco_user_id=m.get("zkteco_user_id"),
+                    full_name=full_name,
+                    card_no=m.get("card_no", "")
+                )
+            except Exception as e:
+                logger.error(f"[EXPIRE_JOB] No se pudo desactivar el chip de {m['id']}: {e}")
+                deactivation_errors.append(m["id"])
+
         return {
             "expired_count": expired_count,
-            "member_ids": member_ids
+            "member_ids": member_ids,
+            "deactivation_errors": deactivation_errors
         }
         
     except Exception as e:
