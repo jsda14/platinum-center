@@ -150,7 +150,9 @@ async def activate_member_plan(mid: str, p_slug: str, p_amount: float, p_tx_id: 
         "plan": p_slug,
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
-        "updated_at": now_iso
+        "updated_at": now_iso,
+        "renewal_reminder_sent": False,
+        "expiration_day_notified": False
     }).eq("id", mid).execute()
 
     # 2. Reactivar chip en ZKTeco si tiene manilla/tarjeta asignada
@@ -399,7 +401,9 @@ async def bold_payment_webhook(
             "plan": plan_slug,
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
-            "updated_at": datetime.now().isoformat()
+            "updated_at": datetime.now().isoformat(),
+            "renewal_reminder_sent": False,
+            "expiration_day_notified": False
         }).eq("id", member_id).execute()
 
         # Buscar el miembro para obtener card_no, zkteco_user_id, full_name

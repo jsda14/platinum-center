@@ -29,7 +29,9 @@ async def expire_members(
 
     # Fecha actual ajustada a Bogotá (UTC-5)
     bogota_tz = timezone(timedelta(hours=-5))
-    today_str = datetime.now(bogota_tz).date().isoformat()
+    today = datetime.now(bogota_tz).date()
+    today_str = today.isoformat()
+    yesterday_str = (today - timedelta(days=1)).isoformat()
     
     logger.info(f"[EXPIRE_JOB] Buscando membresías activas vencidas (end_date < {today_str})")
 
@@ -43,20 +45,33 @@ async def expire_members(
 
         members_to_expire = res.data or []
 
-        if not members_to_expire:
+        # El pg_cron 'check-expired-members' de Supabase corre cada hora y a
+        # medianoche (Bogotá) ya deja en 'expired' a los que vencieron ayer,
+        # antes de que corra este job. Sin esta segunda consulta nunca se les
+        # desactiva el chip.
+        already_res = supabase_client.table("members")\
+            .select("id, card_no, zkteco_user_id, profile_id")\
+            .eq("status", "expired")\
+            .eq("end_date", yesterday_str)\
+            .execute()
+        already_expired = already_res.data or []
+        members_to_deactivate = members_to_expire + already_expired
+
+        if not members_to_deactivate:
             logger.info("[EXPIRE_JOB] No hay membresías para expirar hoy.")
             return {"expired_count": 0, "member_ids": []}
 
-        member_ids = [m["id"] for m in members_to_expire]
+        member_ids = [m["id"] for m in members_to_deactivate]
         logger.info(f"[EXPIRE_JOB] Encontradas {len(member_ids)} membresías a expirar: {member_ids}")
 
         # 2. Actualizar status a 'expired' de forma masiva
-        update_res = supabase_client.table("members")\
-            .update({"status": "expired"})\
-            .in_("id", member_ids)\
-            .execute()
-
-        expired_count = len(update_res.data) if update_res.data else 0
+        expired_count = 0
+        if members_to_expire:
+            update_res = supabase_client.table("members")\
+                .update({"status": "expired"})\
+                .in_("id", [m["id"] for m in members_to_expire])\
+                .execute()
+            expired_count = len(update_res.data) if update_res.data else 0
         logger.info(f"[EXPIRE_JOB] Éxito. {expired_count} membresías expiradas.")
 
         # 3. Desactivar el chip en ZKBioSecurity para cada uno. Este paso NO
@@ -67,7 +82,7 @@ async def expire_members(
         # consumibles dentro de /access-event en zkteco.py -- este cron, que
         # expira por FECHA, nunca pasaba por ahí.)
         deactivation_errors = []
-        for m in members_to_expire:
+        for m in members_to_deactivate:
             if not m.get("card_no"):
                 continue
             full_name = "Miembro"
@@ -123,7 +138,7 @@ async def send_expiration_reminders(
     in_3_days = (today + timedelta(days=3)).isoformat()
     today_str = today.isoformat()
 
-    results = {"reminder_2_3_days": 0, "expiration_today": 0, "day_pass_low": 0}
+    results = {"reminder_2_3_days": 0, "expiration_today": 0, "day_pass_low": 0, "failed": 0}
 
     # 1. Recordatorio 2-3 días antes
     res = supabase_client.table("members")\
@@ -140,15 +155,18 @@ async def send_expiration_reminders(
             p = profile_res.data[0]
             days_remaining = (datetime.fromisoformat(m["end_date"]).date() - today).days
             try:
-                await invoke_send_notification({
+                sent = await invoke_send_notification({
                     'type': 'EXPIRATION_WARNING',
                     'member_email': p["email"],
                     'member_name': p.get("full_name") or "Miembro",
                     'days_remaining': days_remaining,
                     'end_date': m["end_date"]
                 })
-                supabase_client.table("members").update({"renewal_reminder_sent": True}).eq("id", m["id"]).execute()
-                results["reminder_2_3_days"] += 1
+                if sent:
+                    supabase_client.table("members").update({"renewal_reminder_sent": True}).eq("id", m["id"]).execute()
+                    results["reminder_2_3_days"] += 1
+                else:
+                    results["failed"] += 1
             except Exception as e:
                 logger.error(f"[EXPIRATION_REMINDERS] Error enviando recordatorio a {p['email']}: {e}")
 
@@ -165,14 +183,17 @@ async def send_expiration_reminders(
         if profile_res.data and profile_res.data[0].get("email"):
             p = profile_res.data[0]
             try:
-                await invoke_send_notification({
+                sent = await invoke_send_notification({
                     'type': 'EXPIRATION_TODAY',
                     'member_email': p["email"],
                     'member_name': p.get("full_name") or "Miembro",
                     'end_date': m["end_date"]
                 })
-                supabase_client.table("members").update({"expiration_day_notified": True}).eq("id", m["id"]).execute()
-                results["expiration_today"] += 1
+                if sent:
+                    supabase_client.table("members").update({"expiration_day_notified": True}).eq("id", m["id"]).execute()
+                    results["expiration_today"] += 1
+                else:
+                    results["failed"] += 1
             except Exception as e:
                 logger.error(f"[EXPIRATION_REMINDERS] Error enviando aviso del día a {p['email']}: {e}")
 
@@ -194,7 +215,7 @@ async def send_expiration_reminders(
             if profile_res.data and profile_res.data[0].get("email"):
                 p = profile_res.data[0]
                 try:
-                    await invoke_send_notification({
+                    sent = await invoke_send_notification({
                         'type': 'DAY_PASS_LOW_WARNING',
                         'member_email': p["email"],
                         'member_name': p.get("full_name") or "Miembro",
@@ -202,8 +223,11 @@ async def send_expiration_reminders(
                         'days_used': dp["days_used"],
                         'days_total': dp["days_total"]
                     })
-                    supabase_client.table("member_day_passes").update({"low_days_warning_sent": True}).eq("id", dp["id"]).execute()
-                    results["day_pass_low"] += 1
+                    if sent:
+                        supabase_client.table("member_day_passes").update({"low_days_warning_sent": True}).eq("id", dp["id"]).execute()
+                        results["day_pass_low"] += 1
+                    else:
+                        results["failed"] += 1
                 except Exception as e:
                     logger.error(f"[EXPIRATION_REMINDERS] Error enviando aviso de días bajos: {e}")
 
